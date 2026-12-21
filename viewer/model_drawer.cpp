@@ -483,6 +483,10 @@ model_drawer::model_drawer(std::string path) : data(new model_data()) {
 
   data->resources.shader =
       shader_utils::load_program("../viewer/shaders/shader.vert", "../viewer/shaders/shader.frag");
+  if (data->resources.shader < 0) {
+    data->resources.shader =
+        shader_utils::load_program("viewer/shaders/shader.vert", "viewer/shaders/shader.frag");
+  }
 
   for (std::size_t i = 0; i < data->model.nodes.size(); i++) {
     const auto &node = data->model.nodes[i];
@@ -565,6 +569,24 @@ std::map<std::string, glm::mat4> model_drawer::get_bone_transforms() const {
 void model_drawer::set_bone_transforms(const std::map<std::string, glm::mat4> &values) {
   for (const auto &[name, value] : values) {
     set_bone_transform(name, value);
+  }
+}
+
+void model_drawer::set_node_transform(std::size_t node_index, const glm::mat4 &value) {
+  if (node_index >= data->model.nodes.size()) {
+    return;
+  }
+  const auto &node = data->model.nodes[node_index];
+  auto it = data->resources.nodes.find(&node);
+  if (it != data->resources.nodes.end()) {
+    it->second.transform = value;
+  }
+}
+
+void model_drawer::set_node_transforms(const std::vector<glm::mat4> &values) {
+  const std::size_t count = std::min(values.size(), data->model.nodes.size());
+  for (std::size_t i = 0; i < count; ++i) {
+    set_node_transform(i, values[i]);
   }
 }
 

@@ -2,7 +2,9 @@
 find_package(GTest CONFIG REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(Ceres REQUIRED)
-find_package(Torch REQUIRED)
+if(MARIONETTE_ENABLE_TORCH)
+    find_package(Torch REQUIRED)
+endif()
 
 enable_testing()
 
@@ -34,6 +36,19 @@ target_link_libraries(test_autodiff
 
 add_test(NAME test_autodiff COMMAND test_autodiff)
 
+# Test: Pose Primitive Pipeline
+add_executable(test_pose_pipeline
+    ${CMAKE_CURRENT_LIST_DIR}/test_pose_pipeline.cpp
+)
+
+target_link_libraries(test_pose_pipeline
+    PRIVATE
+    GTest::gtest_main
+    marionette
+)
+
+add_test(NAME test_pose_pipeline COMMAND test_pose_pipeline)
+
 # Test: Fitting
 add_executable(test_fitting
     ${CMAKE_CURRENT_LIST_DIR}/test_fitting.cpp
@@ -45,6 +60,7 @@ target_link_libraries(test_fitting
     nlohmann_json::nlohmann_json
 )
 
+if(MARIONETTE_ENABLE_TORCH)
 # Test: Fitting Backward
 add_executable(test_fitting_backward
     ${CMAKE_CURRENT_LIST_DIR}/test_fitting_backward.cpp
@@ -56,5 +72,6 @@ target_link_libraries(test_fitting_backward
     ${TORCH_LIBRARIES}
     nlohmann_json::nlohmann_json
 )
+endif()
 
 

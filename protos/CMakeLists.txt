@@ -15,6 +15,7 @@ find_package(gRPC CONFIG REQUIRED)
 message(STATUS "Using gRPC ${gRPC_VERSION}")
 
 set(_REFLECTION gRPC::grpc++_reflection)
+set(_GRPC_GRPCPP gRPC::grpc++)
 
 # Proto file
 get_filename_component(sensor_proto "${CMAKE_CURRENT_LIST_DIR}/sensor.proto" ABSOLUTE)

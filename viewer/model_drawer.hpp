@@ -28,6 +28,8 @@ class model_drawer {
 
   std::map<std::string, glm::mat4> get_bone_transforms() const;
   void set_bone_transforms(const std::map<std::string, glm::mat4>& values);
+  void set_node_transform(std::size_t node_index, const glm::mat4& value);
+  void set_node_transforms(const std::vector<glm::mat4>& values);
 
   std::vector<std::string> get_bone_names() const {
     std::vector<std::string> names;

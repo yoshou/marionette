@@ -1,7 +1,9 @@
 cmake_minimum_required(VERSION 3.10)
 
 find_package(unofficial-openfbx CONFIG REQUIRED)
-find_package(Torch REQUIRED)
+if(MARIONETTE_ENABLE_TORCH)
+    find_package(Torch REQUIRED)
+endif()
 
 set(CMAKE_CXX_STANDARD 17)
 
@@ -18,13 +20,22 @@ set(CMAKE_CXX_FLAGS_RELEASE "-O2")
 endif ()
 
 # find_package(CUDA 11 REQUIRED)
+set(MARIONETTE_TORCH_SOURCES "")
+if(MARIONETTE_ENABLE_TORCH)
+    list(APPEND MARIONETTE_TORCH_SOURCES
+        ${CMAKE_CURRENT_LIST_DIR}/optimization/automatic_differentiation_backward.cpp
+    )
+endif()
+
 add_library(marionette
-    ${CMAKE_CURRENT_LIST_DIR}/optimization/automatic_differentiation_backward.cpp
+    ${MARIONETTE_TORCH_SOURCES}
     ${CMAKE_CURRENT_LIST_DIR}/optimization/global_registeration.cpp
     ${CMAKE_CURRENT_LIST_DIR}/optimization/articulation_solver.cpp
     ${CMAKE_CURRENT_LIST_DIR}/optimization/icp_3d_2d_optimizer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/optimization/icp_3d_3d_optimizer.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/optimization/banded_pose_ba.cpp
     ${CMAKE_CURRENT_LIST_DIR}/tracking/model_detector.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/tracking/pose_primitive_tracker.cpp
     ${CMAKE_CURRENT_LIST_DIR}/utils/debug.cpp
     ${CMAKE_CURRENT_LIST_DIR}/tracking/motion_tracker.cpp
     ${CMAKE_CURRENT_LIST_DIR}/data_source/base64.cpp
@@ -35,6 +46,11 @@ add_library(marionette
     ${CMAKE_CURRENT_LIST_DIR}/data_source/remote_sensor_stream.cpp
     ${CMAKE_CURRENT_LIST_DIR}/pose_estimation/retarget.cpp
     ${CMAKE_CURRENT_LIST_DIR}/pose_estimation/pose_computation.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/pose_estimation/vrm_rig.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/pose_estimation/motion_filters.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/pose_estimation/stance_solver.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/pose_estimation/hand_transfer.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/pose_estimation/humanoid_retargeter.cpp
     ${CMAKE_CURRENT_LIST_DIR}/tracking/model_detection_worker.cpp
     ${CMAKE_CURRENT_LIST_DIR}/tracking/model_tracking_worker.cpp
     ${CMAKE_CURRENT_LIST_DIR}/data_source/imu_capture.cpp
@@ -53,7 +69,7 @@ target_link_libraries(marionette
     PUBLIC stargazer_sensor_grpc_proto
     PRIVATE unoffical::openfbx::openfbx
     PUBLIC Ceres::ceres
-    PUBLIC ${TORCH_LIBRARIES}
+    $<$<BOOL:${MARIONETTE_ENABLE_TORCH}>:${TORCH_LIBRARIES}>
 
     # ${CUDA_CUFFT_LIBRARIES}
     # ${CUDA_CUBLAS_LIBRARIES}
@@ -83,6 +99,7 @@ target_include_directories(marionette
     PRIVATE
     SYSTEM ${OpenCV_INCLUDE_DIRS}
     SYSTEM ${CERES_INCLUDE_DIRS}
+    SYSTEM ${TINYGLTF_INCLUDE_DIRS}
     SYSTEM ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}
     PUBLIC
     ${CMAKE_CURRENT_LIST_DIR}
@@ -104,10 +121,13 @@ target_sources(marionette
     ${CMAKE_CURRENT_LIST_DIR}/utils/debug.hpp
     ${CMAKE_CURRENT_LIST_DIR}/tracking/features.hpp
     ${CMAKE_CURRENT_LIST_DIR}/core/frame.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/core/pose_primitive.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/optimization/banded_pose_ba.hpp
     ${CMAKE_CURRENT_LIST_DIR}/optimization/global_registeration.hpp
     ${CMAKE_CURRENT_LIST_DIR}/optimization/icp_3d_2d_optimizer.hpp
     ${CMAKE_CURRENT_LIST_DIR}/optimization/icp_3d_3d_optimizer.hpp
     ${CMAKE_CURRENT_LIST_DIR}/tracking/model_detector.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/tracking/pose_primitive_tracker.hpp
     ${CMAKE_CURRENT_LIST_DIR}/core/model.hpp
     ${CMAKE_CURRENT_LIST_DIR}/tracking/motion_estimation.hpp
     ${CMAKE_CURRENT_LIST_DIR}/optimization/nearest_neighbor.hpp
@@ -131,6 +151,12 @@ target_sources(marionette
     ${CMAKE_CURRENT_LIST_DIR}/pose_estimation/retarget.hpp
     ${CMAKE_CURRENT_LIST_DIR}/core/frame_queue.hpp
     ${CMAKE_CURRENT_LIST_DIR}/pose_estimation/pose_computation.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/pose_estimation/so3_utils.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/pose_estimation/vrm_rig.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/pose_estimation/motion_filters.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/pose_estimation/stance_solver.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/pose_estimation/hand_transfer.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/pose_estimation/humanoid_retargeter.hpp
     ${CMAKE_CURRENT_LIST_DIR}/tracking/model_detection_worker.hpp
     ${CMAKE_CURRENT_LIST_DIR}/tracking/model_tracking_worker.hpp
     ${CMAKE_CURRENT_LIST_DIR}/data_source/imu_capture.hpp

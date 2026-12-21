@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.10)
 
-if(NOT WIN32)
+if(NOT WIN32 AND MARIONETTE_ENABLE_PROFILING)
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -pg")
     set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -pg")
     set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -pg")
@@ -56,14 +56,14 @@ target_link_libraries(ir_viewer
     $<$<NOT:$<BOOL:${WIN32}>>:pthread>
     $<$<AND:$<CXX_COMPILER_ID:GNU>,$<VERSION_LESS:$<CXX_COMPILER_VERSION>,9.0>>:stdc++fs>
     $<$<NOT:$<BOOL:${WIN32}>>:protobuf::libprotobuf>
-    $<$<NOT:$<BOOL:${WIN32}>>:gRPC::grpc++_unsecure>
+    $<$<NOT:$<BOOL:${WIN32}>>:gRPC::grpc++>
     $<$<NOT:$<BOOL:${WIN32}>>:gRPC::grpc++_reflection>
     nlohmann_json::nlohmann_json
 )
 
 target_compile_options(ir_viewer
     PRIVATE
-    $<$<CXX_COMPILER_ID:Clang>:-Wall -Wextra -Wno-unused-parameter -pg>
+    $<$<CXX_COMPILER_ID:Clang>:-Wall -Wextra -Wno-unused-parameter>
     $<$<CONFIG:RELEASE>:-O2>
     $<$<AND:$<CONFIG:DEBUG>,$<OR:$<CXX_COMPILER_ID:GNU>,$<CXX_COMPILER_ID:Clang>>>:-g -O0>
     $<$<AND:$<CONFIG:DEBUG>,$<CXX_COMPILER_ID:MSVC>>:/Zi /Od>)
@@ -134,13 +134,13 @@ target_link_libraries(log_viewer_app
     $<$<NOT:$<BOOL:${WIN32}>>:pthread>
     $<$<AND:$<CXX_COMPILER_ID:GNU>,$<VERSION_LESS:$<CXX_COMPILER_VERSION>,9.0>>:stdc++fs>
     $<$<NOT:$<BOOL:${WIN32}>>:protobuf::libprotobuf>
-    $<$<NOT:$<BOOL:${WIN32}>>:gRPC::grpc++_unsecure>
+    $<$<NOT:$<BOOL:${WIN32}>>:gRPC::grpc++>
     $<$<NOT:$<BOOL:${WIN32}>>:gRPC::grpc++_reflection>
 )
 
 target_compile_options(log_viewer_app
     PRIVATE
-    $<$<CXX_COMPILER_ID:Clang>:-Wall -Wextra -Wno-unused-parameter -pg>
+    $<$<CXX_COMPILER_ID:Clang>:-Wall -Wextra -Wno-unused-parameter>
     $<$<CONFIG:RELEASE>:-O2>
     $<$<AND:$<CONFIG:DEBUG>,$<OR:$<CXX_COMPILER_ID:GNU>,$<CXX_COMPILER_ID:Clang>>>:-g -O0>
     $<$<AND:$<CONFIG:DEBUG>,$<CXX_COMPILER_ID:MSVC>>:/Zi /Od>)
@@ -200,7 +200,7 @@ target_link_libraries(imu_viewer_app
     $<$<NOT:$<BOOL:${WIN32}>>:pthread>
     $<$<AND:$<CXX_COMPILER_ID:GNU>,$<VERSION_LESS:$<CXX_COMPILER_VERSION>,9.0>>:stdc++fs>
     $<$<NOT:$<BOOL:${WIN32}>>:protobuf::libprotobuf>
-    $<$<NOT:$<BOOL:${WIN32}>>:gRPC::grpc++_unsecure>
+    $<$<NOT:$<BOOL:${WIN32}>>:gRPC::grpc++>
     $<$<NOT:$<BOOL:${WIN32}>>:gRPC::grpc++_reflection>
 )
 
@@ -217,7 +217,7 @@ endif()
 
 target_compile_options(imu_viewer_app
     PRIVATE
-    $<$<CXX_COMPILER_ID:Clang>:-Wall -Wextra -Wno-unused-parameter -pg>
+    $<$<CXX_COMPILER_ID:Clang>:-Wall -Wextra -Wno-unused-parameter>
     $<$<CONFIG:RELEASE>:-O2>
     $<$<AND:$<CONFIG:DEBUG>,$<OR:$<CXX_COMPILER_ID:GNU>,$<CXX_COMPILER_ID:Clang>>>:-g -O0>
     $<$<AND:$<CONFIG:DEBUG>,$<CXX_COMPILER_ID:MSVC>>:/Zi /Od>)
@@ -281,7 +281,7 @@ target_link_libraries(imu_server_app
     $<$<NOT:$<BOOL:${WIN32}>>:pthread>
     $<$<AND:$<CXX_COMPILER_ID:GNU>,$<VERSION_LESS:$<CXX_COMPILER_VERSION>,9.0>>:stdc++fs>
     $<$<NOT:$<BOOL:${WIN32}>>:protobuf::libprotobuf>
-    $<$<NOT:$<BOOL:${WIN32}>>:gRPC::grpc++_unsecure>
+    $<$<NOT:$<BOOL:${WIN32}>>:gRPC::grpc++>
     $<$<NOT:$<BOOL:${WIN32}>>:gRPC::grpc++_reflection>
     $<$<BOOL:${WIN32}>:protobuf::libprotobuf>
     $<$<BOOL:${WIN32}>:gRPC::grpc++_unsecure>
@@ -309,4 +309,64 @@ endif()
 
 target_sources(imu_server_app
     PRIVATE
+)
+
+add_executable(pose_viewer
+    ${CMAKE_CURRENT_LIST_DIR}/viewer.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sphere_drawer.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/grid_drawer.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/model_drawer.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/bone_drawer.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/axis_drawer.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/pose_viewer_app.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/shader_utils.cpp
+)
+
+target_compile_definitions(pose_viewer
+    PUBLIC
+    GLOG_NO_ABBREVIATED_SEVERITIES
+    GOOGLE_GLOG_DLL_DECL=
+    _MBCS
+    GLM_ENABLE_EXPERIMENTAL
+)
+
+add_dependencies(pose_viewer
+    marionette
+    stargazer_sensor_grpc_proto
+)
+
+target_include_directories(pose_viewer
+    SYSTEM PRIVATE
+    ${TINYGLTF_INCLUDE_DIRS}
+    PRIVATE ${CMAKE_SOURCE_DIR}/src
+)
+
+target_link_libraries(pose_viewer
+    ceres
+    glfw
+    marionette
+    stargazer_sensor_grpc_proto
+    glad::glad
+    $<$<NOT:$<BOOL:${WIN32}>>:pthread>
+    $<$<NOT:$<BOOL:${WIN32}>>:protobuf::libprotobuf>
+    $<$<NOT:$<BOOL:${WIN32}>>:gRPC::grpc++>
+    $<$<NOT:$<BOOL:${WIN32}>>:gRPC::grpc++_reflection>
+    nlohmann_json::nlohmann_json
+)
+
+target_compile_options(pose_viewer
+    PRIVATE
+    $<$<CXX_COMPILER_ID:Clang>:-Wall -Wextra -Wno-unused-parameter>
+    $<$<CONFIG:RELEASE>:-O2>
+    $<$<AND:$<CONFIG:DEBUG>,$<OR:$<CXX_COMPILER_ID:GNU>,$<CXX_COMPILER_ID:Clang>>>:-g -O0>
+    $<$<AND:$<CONFIG:DEBUG>,$<CXX_COMPILER_ID:MSVC>>:/Zi /Od>)
+
+target_sources(pose_viewer
+    PRIVATE
+    ${CMAKE_CURRENT_LIST_DIR}/viewer.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/sphere_drawer.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/grid_drawer.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/model_drawer.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/bone_drawer.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/axis_drawer.hpp
 )
