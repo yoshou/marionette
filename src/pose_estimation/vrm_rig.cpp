@@ -525,10 +525,19 @@ bool vrm_rig::save_glb(const std::string& output_path, const std::string& clip_n
   doc["animations"].push_back(
       {{"name", clip_name}, {"channels", channels}, {"samplers", samplers}});
 
-  // Strip VRM extension into asset.extras.sourceVRM to emit standard glTF 2.0 (matching rig.py).
+  std::string avatar_credit;
+  // Strip VRM extension into asset.extras.sourceVRM to emit standard glTF 2.0.
   if (doc.contains("extensions") && doc["extensions"].contains("VRM")) {
     if (doc["extensions"]["VRM"].contains("meta")) {
-      doc["asset"]["extras"] = {{"sourceVRM", doc["extensions"]["VRM"]["meta"]}};
+      const auto& meta = doc["extensions"]["VRM"]["meta"];
+      const std::string title = meta.value("title", "");
+      const std::string author = meta.value("author", "");
+      if (!title.empty()) {
+        avatar_credit = author.empty() ? title : (title + " © " + author);
+      } else if (!author.empty()) {
+        avatar_credit = author;
+      }
+      doc["asset"]["extras"] = {{"sourceVRM", meta}};
     }
     doc["extensions"].erase("VRM");
     if (doc["extensions"].empty()) {
@@ -560,8 +569,9 @@ bool vrm_rig::save_glb(const std::string& output_path, const std::string& clip_n
   }
 
   doc["buffers"][0]["byteLength"] = raw.size();
+  const std::string source_label = dataset + (recording.empty() ? "" : (" " + recording));
   doc["asset"]["copyright"] =
-      "Alicia Solid © DWANGO Co., Ltd. / " + dataset + (recording.empty() ? "" : (" " + recording));
+      avatar_credit.empty() ? source_label : (avatar_credit + " / " + source_label);
 
   const std::string json_out = doc.dump();
   std::vector<uint8_t> chunks;

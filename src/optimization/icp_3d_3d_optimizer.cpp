@@ -758,11 +758,13 @@ float icp_3d_3d_minimizer::update(std::size_t iter, const model_data& model,
     const auto start = std::chrono::system_clock::now();
 
     ceres::Solver::Options options;
-    options.sparse_linear_algebra_library_type = ceres::EIGEN_SPARSE;
-    options.linear_solver_type = ceres::SPARSE_SCHUR;
-    options.preconditioner_type = ceres::SCHUR_JACOBI;
-    // options.linear_solver_type = ceres::DENSE_QR;
-    // options.linear_solver_type = ceres::DENSE_SCHUR;
+    if (ceres::IsSparseLinearAlgebraLibraryTypeAvailable(ceres::EIGEN_SPARSE)) {
+      options.sparse_linear_algebra_library_type = ceres::EIGEN_SPARSE;
+      options.linear_solver_type = ceres::SPARSE_SCHUR;
+      options.preconditioner_type = ceres::SCHUR_JACOBI;
+    } else {
+      options.linear_solver_type = ceres::DENSE_QR;
+    }
     options.minimizer_progress_to_stdout = false;
     options.max_num_iterations = 10;
 
