@@ -36,9 +36,13 @@ struct vrm_rig_indices_t {
 
   // Optional secondary animation chains (empty if absent in a VRM model).
   std::vector<int> skirt_hem;
+  std::vector<std::vector<int>> skirt_chains;
   std::vector<std::vector<int>> hair_chains;
+  std::vector<std::vector<int>> scarf_chains;
+  std::vector<std::vector<int>> frill_chains;
 
   // Optional blink morph target metadata.
+  int blink_mesh = -1;
   int blink_node = -1;
   int blink_target_index = -1;
   int blink_target_count = 0;
@@ -107,6 +111,8 @@ class vrm_rig {
   std::vector<Eigen::Vector3d> rest_;
   std::array<std::vector<Eigen::Vector3d>, 2> shoe_;
   std::map<std::string, int> humanoid_bones_;
+  std::map<int, int> mtoon_shade_tex_;
+  std::map<int, double> mtoon_cutoff_;
 
   // Original raw glTF JSON string + BIN buffer kept for lossless GLB animation baking.
   std::string raw_json_str_;

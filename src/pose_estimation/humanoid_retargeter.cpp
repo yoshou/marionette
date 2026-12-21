@@ -55,10 +55,17 @@ Eigen::Vector3d node_position_rel_hips(const vrm_rig& rig,
   if (k == rig.idx().hips) {
     return Eigen::Vector3d::Zero();
   }
-  const int p = rig.parents()[static_cast<size_t>(k)];
+  const auto& parents = rig.parents();
+  const int p = parents[static_cast<size_t>(k)];
   if (p < 0) return Eigen::Vector3d::Zero();
   const Eigen::Vector3d p_pos = node_position_rel_hips(rig, world, p, t);
-  auto it = world.find(p);
+  int anc = p;
+  auto it = world.end();
+  while (anc >= 0) {
+    it = world.find(anc);
+    if (it != world.end()) break;
+    anc = parents[static_cast<size_t>(anc)];
+  }
   const Eigen::Matrix3d p_rot = (it != world.end()) ? it->second[t] : Eigen::Matrix3d::Identity();
   return p_pos + p_rot * rig.bind()[static_cast<size_t>(k)];
 }
@@ -1219,11 +1226,133 @@ void apply_secondary(const vrm_rig& rig, const std::map<int, std::vector<Eigen::
     }
   }
 
+  // Optional multi-bone skirt chains from VRM secondaryAnimation.
+  const auto& parents = rig.parents();
+  auto find_ancestor_world = [&](int node_id) -> const std::vector<Eigen::Matrix3d>* {
+    int anc = parents[static_cast<size_t>(node_id)];
+    while (anc >= 0) {
+      auto it = world.find(anc);
+      if (it != world.end()) return &it->second;
+      anc = parents[static_cast<size_t>(anc)];
+    }
+    return nullptr;
+  };
+  const auto root_acc_all = gradient_1d(gradient_1d(root));
+
+  if (!idx.skirt_chains.empty()) {
+    const std::array<int, 2> ul = {idx.upper_leg[0], idx.upper_leg[1]};
+    const std::array<int, 2> ll = {idx.lower_leg[0], idx.lower_leg[1]};
+    const auto& w_ul0 = world.at(ul[0]);
+    const auto& w_ul1 = world.at(ul[1]);
+    const std::array<Eigen::Vector3d, 2> bind_ul = {
+        unit_vec(bind[static_cast<size_t>(ll[0])]),
+        unit_vec(bind[static_cast<size_t>(ll[1])]),
+    };
+
+    for (const auto& chain : idx.skirt_chains) {
+      if (chain.empty()) continue;
+      const auto* p_rot_ptr = find_ancestor_world(chain[0]);
+      if (p_rot_ptr == nullptr) continue;
+      const auto& p_rot = *p_rot_ptr;
+
+      const Eigen::Vector3d b0 = bind[static_cast<size_t>(chain[0])];
+      const Eigen::Vector3d radial = unit_vec(Eigen::Vector3d(b0.x(), 0.0, b0.z()));
+      const Eigen::Vector3d rest_dir =
+          (chain.size() >= 2 && bind[static_cast<size_t>(chain[1])].norm() > 1e-4)
+              ? unit_vec(bind[static_cast<size_t>(chain[1])])
+              : unit_vec(Eigen::Vector3d(radial.x() * 0.35, -0.94, radial.z() * 0.35));
+      const double grav_w = (radial.z() > 0.15) ? 0.65 : 0.45;
+      const Eigen::Vector3d tan_axis = unit_vec((-k_axis_y).cross(radial));
+
+      std::vector<Eigen::Vector3d> rot_total(T, Eigen::Vector3d::Zero());
+      for (size_t t = 0; t < T; ++t) {
+        const Eigen::Matrix3d pt = p_rot[t].transpose();
+        const Eigen::Vector3d down_in_p = pt * (-k_axis_y);
+        const Eigen::Vector3d world_acc =
+            (root_acc_all[t] * (k_fps * k_fps)).cwiseMax(-12.0).cwiseMin(12.0);
+        const Eigen::Vector3d inertia_in_p = pt * (-world_acc);
+
+        const std::array<Eigen::Vector3d, 2> leg = {
+            pt * w_ul0[t] * bind_ul[0],
+            pt * w_ul1[t] * bind_ul[1],
+        };
+        double flare = 0.0;
+        for (int s = 0; s < 2; ++s) {
+          const double side_sign = (s == 0) ? -1.0 : 1.0;
+          const double bias = std::clamp(0.8 + side_sign * radial.x() * 1.3, 0.0, 1.0);
+          const double align = leg[s].dot(radial);
+          if (align > 0.15) {
+            const double reach = std::atan2(align, std::max(0.15, -leg[s].y()));
+            flare = std::max(flare, std::clamp(reach - 0.38, 0.0, 0.85) * bias);
+          }
+        }
+
+        const Eigen::Vector3d grav_target = unit_vec(down_in_p + 0.35 * radial);
+        Eigen::Vector3d target_dir =
+            unit_vec((1.0 - grav_w) * rest_dir + grav_w * grav_target + 0.015 * inertia_in_p);
+        if (flare > 1e-4 && tan_axis.norm() > 1e-6) {
+          target_dir = unit_vec(axis_angle_rot(tan_axis, flare * 0.75) * target_dir);
+        }
+        Eigen::Vector3d rv = log_so3(arc_rot(rest_dir, target_dir));
+        const double ang = rv.norm();
+        if (ang > 0.90) rv *= (0.90 / ang);
+        rot_total[t] = rv;
+      }
+
+      double wsum = 0.0;
+      std::vector<double> weights(chain.size());
+      for (size_t ci = 0; ci < chain.size(); ++ci) {
+        weights[ci] = 0.60 * std::pow(0.48, static_cast<double>(ci));
+        wsum += weights[ci];
+      }
+      for (size_t ci = 0; ci < chain.size(); ++ci) {
+        const int nid = chain[ci];
+        const size_t delay = std::min<size_t>(ci, 2);
+        const double w = weights[ci] / std::max(wsum, 1e-9);
+        for (size_t t = 0; t < T; ++t) {
+          const size_t src_t = (t >= delay) ? (t - delay) : 0;
+          local[t][static_cast<size_t>(nid)] = exp_so3(rot_total[src_t] * w);
+        }
+      }
+    }
+  }
+
+  // Optional scarf and frill chains from VRM secondaryAnimation.
+  auto apply_drape_chains = [&](const std::vector<std::vector<int>>& chains, double grav_w) {
+    for (const auto& chain : chains) {
+      if (chain.empty()) continue;
+      const auto* p_rot_ptr = find_ancestor_world(chain[0]);
+      if (p_rot_ptr == nullptr) continue;
+      const auto& p_rot = *p_rot_ptr;
+
+      std::vector<Eigen::Vector3d> drive(T, Eigen::Vector3d::Zero());
+      for (size_t t = 0; t < T; ++t) {
+        const Eigen::Matrix3d pt = p_rot[t].transpose();
+        const Eigen::Vector3d down_in_p = pt * (-k_axis_y);
+        const Eigen::Vector3d world_acc =
+            (root_acc_all[t] * (k_fps * k_fps)).cwiseMax(-12.0).cwiseMin(12.0);
+        const Eigen::Vector3d inertia_in_p = pt * (-world_acc);
+        const Eigen::Vector3d target_dir =
+            unit_vec((1.0 - grav_w) * (-k_axis_y) + grav_w * down_in_p + 0.012 * inertia_in_p);
+        drive[t] = log_so3(arc_rot(-k_axis_y, target_dir)).cwiseMax(-0.55).cwiseMin(0.55);
+      }
+      for (size_t ci = 0; ci < chain.size(); ++ci) {
+        const int nid = chain[ci];
+        const double w = 0.65 / static_cast<double>(ci + 1);
+        for (size_t t = 0; t < T; ++t) {
+          local[t][static_cast<size_t>(nid)] = exp_so3(drive[t] * w);
+        }
+      }
+    }
+  };
+  apply_drape_chains(idx.scarf_chains, 0.45);
+  apply_drape_chains(idx.frill_chains, 0.30);
+
   // Optional hair chains under head.
   if (!idx.hair_chains.empty()) {
     const int head_id = idx.neck_head_chain.back();
     const auto& head_w = world.at(head_id);
-    const auto root_acc = gradient_1d(gradient_1d(root));
+    const auto& root_acc = root_acc_all;
 
     std::vector<Eigen::Vector3d> drive(T);
     for (size_t t = 0; t < T; ++t) {
@@ -1613,11 +1742,17 @@ solved_pose_t primitive_motion_solver::step(const tracked_observation_t& obs) {
     stream_->upper->update(world, local.back(), b_canon.back());
   }
 
-  // Convert solved world rotations to parent-local rotations.
+  // Convert solved world rotations to parent-local rotations (walking past intermediate
+  // non-humanoid nodes that keep identity local rotation).
   const auto& parents = rig_.parents();
   for (const auto& [k, rots] : world) {
-    const int p = parents[static_cast<size_t>(k)];
-    auto pit = (p >= 0) ? world.find(p) : world.end();
+    int p = parents[static_cast<size_t>(k)];
+    auto pit = world.end();
+    while (p >= 0) {
+      pit = world.find(p);
+      if (pit != world.end()) break;
+      p = parents[static_cast<size_t>(p)];
+    }
     for (size_t t = 0; t < T; ++t) {
       const Eigen::Matrix3d p_rot =
           (pit != world.end()) ? pit->second[t] : Eigen::Matrix3d::Identity();

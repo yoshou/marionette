@@ -2,6 +2,7 @@
 
 #include <Eigen/Geometry>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -55,6 +56,17 @@ std::vector<Eigen::Vector3d> read_vec3_accessor(const nlohmann::json& doc,
 
 bool starts_with(const std::string& s, const std::string& prefix) {
   return s.size() >= prefix.size() && s.compare(0, prefix.size(), prefix) == 0;
+}
+
+bool ends_with(const std::string& s, const std::string& suffix) {
+  return s.size() >= suffix.size() &&
+         s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+std::string to_lower(std::string s) {
+  std::transform(s.begin(), s.end(), s.begin(),
+                 [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+  return s;
 }
 
 std::vector<int> trace_chain_inclusive(int ancestor, int descendant,
@@ -238,6 +250,70 @@ bool vrm_rig::load_from_glb_bytes(const std::vector<uint8_t>& blob) {
     }
   }
 
+  // Generic secondary animation chains from VRM secondaryAnimation.boneGroups.
+  idx_.skirt_chains.clear();
+  idx_.scarf_chains.clear();
+  idx_.frill_chains.clear();
+  if (doc.contains("extensions") && doc["extensions"].contains("VRM") &&
+      doc["extensions"]["VRM"].contains("secondaryAnimation") &&
+      doc["extensions"]["VRM"]["secondaryAnimation"].contains("boneGroups")) {
+    const bool need_skirt = idx_.skirt_hem.empty();
+    const bool need_hair = idx_.hair_chains.empty();
+    for (const auto& bg : doc["extensions"]["VRM"]["secondaryAnimation"]["boneGroups"]) {
+      if (!bg.contains("bones") || !bg["bones"].is_array()) continue;
+      std::vector<std::vector<int>> chains;
+      const std::string comment_low = to_lower(bg.value("comment", ""));
+      bool is_skirt = comment_low.find("skirt") != std::string::npos;
+      bool is_hair = comment_low.find("hair") != std::string::npos;
+      bool is_scarf = comment_low.find("scarf") != std::string::npos;
+      bool is_frill = comment_low.find("frill") != std::string::npos;
+
+      for (const auto& root_val : bg["bones"]) {
+        if (!root_val.is_number_integer()) continue;
+        const int root_b = root_val.get<int>();
+        if (root_b < 0 || static_cast<size_t>(root_b) >= n_nodes) continue;
+        const std::string rname = to_lower(node_names_[static_cast<size_t>(root_b)]);
+        if (starts_with(rname, "sk_") || rname.find("skirt") != std::string::npos) {
+          is_skirt = true;
+        }
+        if (rname.find("hair") != std::string::npos || rname.find("mituami") != std::string::npos) {
+          is_hair = true;
+        }
+        if (rname.find("scarf") != std::string::npos || rname.find("ribbon") != std::string::npos) {
+          is_scarf = true;
+        }
+        if (starts_with(rname, "fri_") || rname.find("frill") != std::string::npos) {
+          is_frill = true;
+        }
+
+        std::vector<int> chain;
+        int cur = root_b;
+        while (cur >= 0 && static_cast<size_t>(cur) < n_nodes) {
+          chain.push_back(cur);
+          if (children_[static_cast<size_t>(cur)].empty()) break;
+          cur = children_[static_cast<size_t>(cur)][0];
+        }
+        if (chain.size() >= 2 &&
+            ends_with(to_lower(node_names_[static_cast<size_t>(chain.back())]), "_end")) {
+          chain.pop_back();
+        }
+        if (!chain.empty()) {
+          chains.push_back(std::move(chain));
+        }
+      }
+
+      if (is_skirt && need_skirt) {
+        idx_.skirt_chains.insert(idx_.skirt_chains.end(), chains.begin(), chains.end());
+      } else if (is_hair && need_hair) {
+        idx_.hair_chains.insert(idx_.hair_chains.end(), chains.begin(), chains.end());
+      } else if (is_scarf) {
+        idx_.scarf_chains.insert(idx_.scarf_chains.end(), chains.begin(), chains.end());
+      } else if (is_frill) {
+        idx_.frill_chains.insert(idx_.frill_chains.end(), chains.begin(), chains.end());
+      }
+    }
+  }
+
   // Resolve blink blendshape group (presetName == "blink").
   if (doc.contains("extensions") && doc["extensions"].contains("VRM") &&
       doc["extensions"]["VRM"].contains("blendShapeMaster")) {
@@ -245,6 +321,7 @@ bool vrm_rig::load_from_glb_bytes(const std::vector<uint8_t>& blob) {
     for (const auto& g : groups) {
       if (g.value("presetName", "") == "blink" && g.contains("binds") && !g["binds"].empty()) {
         const int mesh_idx = g["binds"][0]["mesh"].get<int>();
+        idx_.blink_mesh = mesh_idx;
         idx_.blink_target_index = g["binds"][0]["index"].get<int>();
         if (mesh_idx >= 0 && static_cast<size_t>(mesh_idx) < doc["meshes"].size()) {
           const auto& prim0 = doc["meshes"][mesh_idx]["primitives"][0];
@@ -259,6 +336,29 @@ bool vrm_rig::load_from_glb_bytes(const std::vector<uint8_t>& blob) {
           }
         }
         break;
+      }
+    }
+  }
+
+  // Resolve MToon shade textures and cutout alpha rules for faithful glTF export.
+  mtoon_shade_tex_.clear();
+  mtoon_cutoff_.clear();
+  if (doc.contains("extensions") && doc["extensions"].contains("VRM") &&
+      doc["extensions"]["VRM"].contains("materialProperties")) {
+    const auto& mprops = doc["extensions"]["VRM"]["materialProperties"];
+    for (size_t mi = 0; mi < mprops.size(); ++mi) {
+      const auto& mp = mprops[mi];
+      if (mp.contains("textureProperties") && mp["textureProperties"].is_object() &&
+          mp["textureProperties"].contains("_ShadeTexture") &&
+          mp["textureProperties"]["_ShadeTexture"].is_number_integer()) {
+        mtoon_shade_tex_[static_cast<int>(mi)] =
+            mp["textureProperties"]["_ShadeTexture"].get<int>();
+      }
+      if (mp.contains("floatProperties") && mp["floatProperties"].is_object()) {
+        const auto& fp = mp["floatProperties"];
+        if (fp.value("_BlendMode", 0.0) == 1.0) {
+          mtoon_cutoff_[static_cast<int>(mi)] = fp.value("_Cutoff", 0.5);
+        }
       }
     }
   }
@@ -526,6 +626,10 @@ bool vrm_rig::save_glb(const std::string& output_path, const std::string& clip_n
       {{"name", clip_name}, {"channels", channels}, {"samplers", samplers}});
 
   std::string avatar_credit;
+  if (!doc["asset"].contains("extras") || !doc["asset"]["extras"].is_object()) {
+    doc["asset"]["extras"] = nlohmann::json::object();
+  }
+  auto& extras = doc["asset"]["extras"];
   // Strip VRM extension into asset.extras.sourceVRM to emit standard glTF 2.0.
   if (doc.contains("extensions") && doc["extensions"].contains("VRM")) {
     if (doc["extensions"]["VRM"].contains("meta")) {
@@ -537,12 +641,42 @@ bool vrm_rig::save_glb(const std::string& output_path, const std::string& clip_n
       } else if (!author.empty()) {
         avatar_credit = author;
       }
-      doc["asset"]["extras"] = {{"sourceVRM", meta}};
+      extras["sourceVRM"] = meta;
     }
     doc["extensions"].erase("VRM");
     if (doc["extensions"].empty()) {
       doc.erase("extensions");
     }
+  }
+  if (!humanoid_bones_.empty()) {
+    nlohmann::json hb_json = nlohmann::json::object();
+    for (const auto& [bname, nid] : humanoid_bones_) {
+      hb_json[bname] = nid;
+    }
+    extras["humanoidBones"] = std::move(hb_json);
+  }
+  if (idx_.blink_mesh >= 0 && idx_.blink_node >= 0 && idx_.blink_target_index >= 0 &&
+      idx_.blink_target_count > 0) {
+    extras["blinkMeta"] = {
+        {"mesh", idx_.blink_mesh},
+        {"node", idx_.blink_node},
+        {"target", idx_.blink_target_index},
+        {"count", idx_.blink_target_count},
+    };
+  }
+  if (!mtoon_shade_tex_.empty() || !mtoon_cutoff_.empty()) {
+    nlohmann::json shade_json = nlohmann::json::object();
+    for (const auto& [mi, tid] : mtoon_shade_tex_) {
+      shade_json[std::to_string(mi)] = tid;
+    }
+    nlohmann::json cutoff_json = nlohmann::json::object();
+    for (const auto& [mi, cut] : mtoon_cutoff_) {
+      cutoff_json[std::to_string(mi)] = cut;
+    }
+    extras["mtoonMeta"] = {
+        {"shadeTex", std::move(shade_json)},
+        {"cutoff", std::move(cutoff_json)},
+    };
   }
   if (doc.contains("extensionsUsed") && doc["extensionsUsed"].is_array()) {
     auto& eu = doc["extensionsUsed"];
@@ -555,8 +689,13 @@ bool vrm_rig::save_glb(const std::string& output_path, const std::string& clip_n
     }
   }
   if (doc.contains("materials")) {
-    for (auto& mat : doc["materials"]) {
-      if (mat.value("alphaMode", "") != "MASK" && mat.contains("alphaCutoff")) {
+    for (size_t mi = 0; mi < doc["materials"].size(); ++mi) {
+      auto& mat = doc["materials"][mi];
+      auto cit = mtoon_cutoff_.find(static_cast<int>(mi));
+      if (cit != mtoon_cutoff_.end()) {
+        mat["alphaMode"] = "MASK";
+        mat["alphaCutoff"] = cit->second;
+      } else if (mat.value("alphaMode", "") != "MASK" && mat.contains("alphaCutoff")) {
         mat.erase("alphaCutoff");
       }
     }

@@ -14,6 +14,7 @@ import imageio_ffmpeg
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from scipy.interpolate import PchipInterpolator
+from scipy.ndimage import gaussian_filter1d
 
 from .render_vrm import AvatarRenderer
 from .vrm_rig import VrmRig
@@ -22,6 +23,22 @@ FPS_OUT = 30000.0 / 1001.0
 INK = (28, 43, 65)
 GREY = (84, 105, 130)
 BLUE = (29, 96, 193)
+
+# Skeleton edges among the 12 multi-view RGB body joints (L/R Sh, Elb, Wri, Hip, Kne, Ank).
+RGB_BODY_EDGES = [
+    (0, 1),
+    (1, 2),
+    (6, 7),
+    (7, 8),
+    (3, 4),
+    (4, 5),
+    (9, 10),
+    (10, 11),
+    (0, 6),
+    (3, 9),
+    (0, 3),
+    (6, 9),
+]
 
 # Skeleton edges among the 15 tracked IR bones for review overlay.
 IR_BONE_EDGES = [
@@ -83,13 +100,26 @@ def make_writer(
     return output
 
 
-def studio_framing(root: np.ndarray, seconds_rel: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def studio_framing(
+    root: np.ndarray,
+    seconds_rel: np.ndarray,
+    *,
+    hips_rot: np.ndarray | None = None,
+    fps: float = FPS_OUT,
+) -> tuple[np.ndarray, np.ndarray]:
     """Smooth actor-tracking orbit camera for full-body studio video rendering."""
     dur = max(1.0, float(seconds_rel[-1]))
-    knot_fracs = np.array([0.0, 0.08, 0.18, 0.28, 0.40, 0.52, 0.64, 0.76, 0.88, 1.0])
-    knot_deg = np.array([15.0, -28.0, 38.0, -52.0, 22.0, -35.0, 48.0, -24.0, 30.0, 12.0])
-    azimuth = PchipInterpolator(knot_fracs * dur, knot_deg)(seconds_rel)
-    theta = np.deg2rad(azimuth)
+    if hips_rot is not None and len(hips_rot) == len(root):
+        # VRM 0.x avatar faces -Z in rest pose; smoothly follow unwrapped actor front azimuth.
+        fwd = hips_rot[:, :, 2] * -1.0
+        base_theta = np.unwrap(np.arctan2(fwd[:, 0], -fwd[:, 2]))
+        smooth_theta = gaussian_filter1d(base_theta, sigma=max(1.0, fps * 3.0), mode="nearest")
+        sweep = np.deg2rad(28.0) * np.sin(2.0 * np.pi * seconds_rel / 26.0 + 0.55)
+        theta = smooth_theta + sweep
+    else:
+        knot_fracs = np.array([0.0, 0.08, 0.18, 0.28, 0.40, 0.52, 0.64, 0.76, 0.88, 1.0])
+        knot_deg = np.array([15.0, -28.0, 38.0, -52.0, 22.0, -35.0, 48.0, -24.0, 30.0, 12.0])
+        theta = np.deg2rad(PchipInterpolator(knot_fracs * dur, knot_deg)(seconds_rel))
 
     center = root.copy()
     for i in range(1, len(center)):
@@ -130,7 +160,7 @@ def render_studio_video(
         root = p[:, rig.hips_id]
         seconds_rel = np.arange(len(r), dtype=np.float64) / fps
 
-    center, eyes = studio_framing(root, seconds_rel)
+    center, eyes = studio_framing(root, seconds_rel, hips_rot=r[:, rig.hips_id], fps=fps)
     renderer = AvatarRenderer(rig, studio=True)
     credit = rig.avatar_credit() or None
 
@@ -379,18 +409,260 @@ def render_review_video(
     print(f"Saved review video: {output_mp4}")
 
 
+def _load_mpd1(mpd1_path: Path) -> dict:
+    """Load binary pose dump (MPD1) emitted by marionette_pose_cli --output-dump."""
+    raw = mpd1_path.read_bytes()
+    magic, nf, nn, nc, fps, scale = struct.unpack_from("<4sIIIdd", raw, 0)
+    if magic != b"MPD1":
+        raise ValueError(f"Invalid MPD1 magic in {mpd1_path}: {magic!r}")
+    heading = np.frombuffer(raw, dtype="<f8", count=9, offset=32).reshape(3, 3).copy()
+
+    # Per-frame fixed + trailing sizes matching marionette/app/pose_cli_app.cpp.
+    # Header per frame: frame_number(8) + ts_us(8) + xyz(12*3*8=288) + body(12*3*8=288)
+    # + root(3*8=24) + blink(8) + lock(2) + pivot(2) + miss(12) + hand_inf(10) = 650 bytes
+    fixed_bytes = 8 + 8 + 12 * 3 * 8 + 12 * 3 * 8 + 3 * 8 + 8 + 2 + 2 + 12 + 10
+    trail_bytes = nn * 9 * 4 + nc * 4 + nc * 12 * 3 * 4
+    stride = fixed_bytes + trail_bytes
+
+    timestamps_us = np.empty(nf, dtype=np.int64)
+    xyz_mm = np.empty((nf, 12, 3), dtype=np.float64)
+    root_pos = np.empty((nf, 3), dtype=np.float64)
+    missing = np.empty((nf, 12), dtype=bool)
+
+    off = 104
+    for i in range(nf):
+        _, ts_us = struct.unpack_from("<Qq", raw, off)
+        timestamps_us[i] = ts_us
+        xyz_mm[i] = np.frombuffer(raw, dtype="<f8", count=36, offset=off + 16).reshape(12, 3)
+        root_pos[i] = np.frombuffer(raw, dtype="<f8", count=3, offset=off + 592)
+        miss_u8 = np.frombuffer(raw, dtype=np.uint8, count=12, offset=off + 628)
+        missing[i] = miss_u8 != 0
+        off += stride
+
+    return dict(
+        nf=nf,
+        nn=nn,
+        nc=nc,
+        fps=float(fps),
+        scale=float(scale),
+        heading=heading,
+        timestamp_us=timestamps_us,
+        xyz_mm=xyz_mm,
+        root_pos=root_pos,
+        missing=missing,
+    )
+
+
+def _load_rgb_camera(calib_path: Path, cam_name: str) -> dict:
+    cfg = json.loads(calib_path.read_text())["cameras"]
+    match = [c for c in cfg if str(c["name"]) == str(cam_name)]
+    if not match:
+        raise ValueError(f"Camera {cam_name!r} not found in {calib_path}")
+    c = match[0]
+    K = np.array(c["K"], dtype=np.float64)
+    R = np.array(c["R"], dtype=np.float64)
+    t = np.array(c["t"], dtype=np.float64).ravel() * 10.0  # cm to mm
+    dist = np.array(c["distCoef"], dtype=np.float64)
+    cam_pos_mm = -t @ R
+    return dict(
+        name=str(c["name"]),
+        K=K,
+        R=R,
+        t=t,
+        dist=dist,
+        rvec=cv2.Rodrigues(R)[0],
+        pos_mm=cam_pos_mm,
+    )
+
+
+def _draw_rgb_skeleton(im: np.ndarray, pts2d: np.ndarray, missing: np.ndarray) -> None:
+    pts = np.clip(np.round(pts2d), -4096, 4096).astype(int)
+    for thickness in (6, 3):
+        for i, (a, b) in enumerate(RGB_BODY_EDGES):
+            color = (
+                ((248, 219, 66) if a < 6 else (54, 174, 255)) if i < 8 else (247, 247, 247)
+            )
+            cv2.line(
+                im,
+                tuple(pts[a]),
+                tuple(pts[b]),
+                (34, 31, 29) if thickness == 6 else color,
+                thickness,
+                cv2.LINE_AA,
+            )
+    for pt, miss in zip(pts, missing):
+        cv2.circle(im, tuple(pt), 6, (31, 25, 18), -1, cv2.LINE_AA)
+        cv2.circle(
+            im,
+            tuple(pt),
+            4,
+            (91, 73, 255) if miss else (250, 250, 250),
+            -1,
+            cv2.LINE_AA,
+        )
+
+
+def render_rgb_review_video(
+    glb_path: Path,
+    dump_path: Path,
+    db_path: Path,
+    calib_path: Path,
+    output_mp4: Path,
+    *,
+    cam_top: str = "101",
+    cam_bot: str = "104",
+    max_frames: int | None = None,
+) -> None:
+    """Render 3-panel comparison video: two RGB cameras, 3D skeleton overlay, and retargeted avatar."""
+    cv2.setNumThreads(1)
+    rig = VrmRig(glb_path)
+    r, p, blink, fps = rig.read(0)
+    dump = _load_mpd1(dump_path)
+
+    n_frames = min(len(r), dump["nf"])
+    if max_frames is not None:
+        n_frames = min(n_frames, max_frames)
+
+    cam_b = _load_rgb_camera(calib_path, cam_bot)
+    xyz_mm = dump["xyz_mm"][:n_frames]
+    missing = dump["missing"][:n_frames]
+    seconds = dump["timestamp_us"][:n_frames].astype(np.float64) * 1e-6
+    seconds_rel = seconds - seconds[0]
+
+    # Project 12 3D joints (solver mm) into cam_bot native pixel coordinates.
+    proj_flat, _ = cv2.projectPoints(
+        xyz_mm.reshape(-1, 3), cam_b["rvec"], cam_b["t"], cam_b["K"], cam_b["dist"]
+    )
+    proj_2d = proj_flat.reshape(n_frames, 12, 2)
+
+    # Match avatar camera azimuth to real cam_bot direction in facing-aligned VRM space.
+    pos_mm = cam_b["pos_mm"]
+    pos_canon = np.array([pos_mm[2], -pos_mm[1], pos_mm[0]], dtype=np.float64) * 0.001
+    direction = pos_canon @ dump["heading"].T
+    direction[1] = 0.0
+    direction = direction / max(1e-6, float(np.linalg.norm(direction)))
+    eye_offset = 5.2 * direction + np.array([0.0, 1.05, 0.0])
+
+    centers = gaussian_filter1d(p[:n_frames, rig.hips_id], sigma=4.0, axis=0, mode="nearest")
+    centers[:, 1] = 0.84
+
+    avatar_title = rig.avatar_title()
+    avatar_credit = rig.avatar_credit()
+
+    bg = Image.new("RGB", (1440, 900), (245, 248, 251))
+    draw = ImageDraw.Draw(bg)
+    draw.rectangle((0, 0, 1440, 65), fill=INK)
+    _text(draw, (24, 32), "MARIONETTE    /    RGB  MOCAP  REVIEW", 22, "white", True)
+    _text(draw, (24, 92), f"01    Source RGB    /    Camera {cam_top}", 20, INK, True)
+    _text(
+        draw,
+        (24, 499),
+        f"02    Projected 3D skeleton    /    Camera {cam_bot}",
+        20,
+        INK,
+        True,
+    )
+    _text(
+        draw,
+        (687, 92),
+        f"03    Retargeted {avatar_title}    /    Camera {cam_bot} azimuth",
+        20,
+        BLUE,
+        True,
+    )
+    if avatar_credit:
+        _text(draw, (687, 857), avatar_credit, 15, GREY)
+    bg_bgr = cv2.cvtColor(np.array(bg), cv2.COLOR_RGB2BGR)
+
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    cur = con.cursor()
+
+    # Global DB start timestamp across all RGB image topics (matches stargazer_pose_stream).
+    t0_row = cur.execute(
+        "SELECT MIN(m.timestamp) FROM messages m JOIN topics t ON m.topic_id=t.id WHERE t.name LIKE 'image_%'"
+    ).fetchone()
+    global_t0_ms = float(t0_row[0])
+
+    cam_indices = {}
+    for cname in (cam_top, cam_bot):
+        tid = cur.execute("SELECT id FROM topics WHERE name=?", (f"image_{cname}",)).fetchone()[0]
+        rows = cur.execute(
+            "SELECT timestamp, id FROM messages WHERE topic_id=? ORDER BY timestamp ASC", (tid,)
+        ).fetchall()
+        cam_indices[cname] = (
+            np.array([row[0] - global_t0_ms for row in rows], dtype=np.float64),
+            np.array([row[1] for row in rows], dtype=np.int64),
+        )
+
+    def fetch_rgb_frame(cname: str, target_rel_ms: float) -> np.ndarray:
+        t_arr, id_arr = cam_indices[cname]
+        if len(t_arr) == 0:
+            return np.zeros((540, 960, 3), dtype=np.uint8)
+        idx = int(np.searchsorted(t_arr, target_rel_ms))
+        idx = min(max(idx, 0), len(t_arr) - 1)
+        if idx > 0 and abs(t_arr[idx - 1] - target_rel_ms) < abs(t_arr[idx] - target_rel_ms):
+            idx -= 1
+        blob = cur.execute("SELECT data FROM messages WHERE id=?", (int(id_arr[idx]),)).fetchone()[0]
+        im = cv2.imdecode(np.frombuffer(blob, np.uint8), cv2.IMREAD_COLOR)
+        return im if im is not None else np.zeros((540, 960, 3), dtype=np.uint8)
+
+    renderer = AvatarRenderer(rig, studio=False)
+    video = make_writer(output_mp4, (1440, 900), fps=fps, credit=avatar_credit or None)
+    try:
+        for i in range(n_frames):
+            panel = bg_bgr.copy()
+            rel_ms = float(dump["timestamp_us"][i]) * 1e-3
+            im_top = fetch_rgb_frame(cam_top, rel_ms)
+            im_bot = fetch_rgb_frame(cam_bot, rel_ms)
+            _draw_rgb_skeleton(im_bot, proj_2d[i], missing[i])
+
+            for y_top, im in [(116, im_top), (522, im_bot)]:
+                panel[y_top : y_top + 360, 24:664] = cv2.resize(
+                    im, (640, 360), interpolation=cv2.INTER_AREA
+                )
+
+            c_i = centers[i]
+            panel[116:826, 687:1417] = renderer.frame(
+                r[i], p[i], blink[i], c_i, c_i + eye_offset, 730, 710, span=2.18
+            )
+            cv2.putText(
+                panel,
+                f"DB   {seconds[i]:06.2f} s     /     {i:04d}",
+                (1000, 41),
+                cv2.FONT_HERSHEY_DUPLEX,
+                0.74,
+                (249, 250, 255),
+                1,
+                cv2.LINE_AA,
+            )
+            video.send(panel)
+            if i % 500 == 0 or i + 1 == n_frames:
+                print(
+                    f"[review-rgb] rendered {i + 1}/{n_frames} frames ({seconds_rel[i]:.1f}s)",
+                    flush=True,
+                )
+    finally:
+        con.close()
+        video.close()
+        renderer.ctx.release()
+    print(f"Saved RGB review video: {output_mp4}")
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Render studio and IR review MP4 videos from a VRM GLB")
-    ap.add_argument("mode", choices=["studio", "review", "all"])
+    ap = argparse.ArgumentParser(
+        description="Render studio and camera-overlay review MP4 videos from a VRM GLB"
+    )
+    ap.add_argument("mode", choices=["studio", "review", "review-rgb", "all"])
     ap.add_argument("--glb", type=Path, required=True, help="Input baked glTF 2.0 .glb")
-    ap.add_argument("--npz", type=Path, default=None, help="Motion metadata .npz (required for review)")
+    ap.add_argument("--npz", type=Path, default=None, help="Motion metadata .npz (for IR review)")
+    ap.add_argument("--dump", type=Path, default=None, help="MPD1 pose dump (for RGB review)")
     ap.add_argument("--studio-mp4", type=Path, default=None, help="Output 1920x1080 studio MP4")
     ap.add_argument("--review-mp4", type=Path, default=None, help="Output 1440x900 review MP4")
     ap.add_argument("--db", type=Path, default=None, help="Source SQLite capture DB (for review)")
-    ap.add_argument("--calib", type=Path, default=None, help="IR parameters JSON (for review)")
-    ap.add_argument("--mk3d", type=Path, default=None, help="MK3D 3D markers binary (for review)")
-    ap.add_argument("--cam-top", type=int, default=3, help="Top IR camera index for review")
-    ap.add_argument("--cam-bot", type=int, default=15, help="Bottom overlay IR camera index for review")
+    ap.add_argument("--calib", type=Path, default=None, help="Calibration JSON (for review)")
+    ap.add_argument("--mk3d", type=Path, default=None, help="MK3D 3D markers binary (for IR review)")
+    ap.add_argument("--cam-top", type=str, default="3", help="Top camera ID for review")
+    ap.add_argument("--cam-bot", type=str, default="15", help="Bottom overlay camera ID for review")
     ap.add_argument("--preview-grid", type=Path, default=None, help="Optional 6-frame preview grid image")
     args = ap.parse_args()
 
@@ -420,6 +692,28 @@ def main() -> int:
             args.db,
             args.calib,
             args.mk3d,
+            args.review_mp4,
+            cam_top=int(args.cam_top),
+            cam_bot=int(args.cam_bot),
+        )
+    if args.mode == "review-rgb":
+        missing = [
+            flag
+            for flag, val in [
+                ("--dump", args.dump),
+                ("--db", args.db),
+                ("--calib", args.calib),
+                ("--review-mp4", args.review_mp4),
+            ]
+            if val is None
+        ]
+        if missing:
+            ap.error(f"review-rgb mode requires: {', '.join(missing)}")
+        render_rgb_review_video(
+            args.glb,
+            args.dump,
+            args.db,
+            args.calib,
             args.review_mp4,
             cam_top=args.cam_top,
             cam_bot=args.cam_bot,

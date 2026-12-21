@@ -212,9 +212,18 @@ upper_filter::upper_filter(const vrm_rig& rig) {
   }
   finger_count_ = local_ids_.size();
 
-  // Optional secondary skirt + hair nodes.
+  // Optional secondary skirt, hair, scarf, and frill nodes.
   for (int nid : idx.skirt_hem) local_ids_.push_back(nid);
+  for (const auto& chain : idx.skirt_chains) {
+    for (int nid : chain) local_ids_.push_back(nid);
+  }
   for (const auto& chain : idx.hair_chains) {
+    for (int nid : chain) local_ids_.push_back(nid);
+  }
+  for (const auto& chain : idx.scarf_chains) {
+    for (int nid : chain) local_ids_.push_back(nid);
+  }
+  for (const auto& chain : idx.frill_chains) {
     for (int nid : chain) local_ids_.push_back(nid);
   }
 }
