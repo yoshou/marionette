@@ -72,6 +72,11 @@ void remote_sensor_stream::stop() {
 
 void remote_sensor_stream::subscribe_sphere(
     const std::string& name, std::function<void(const std::vector<glm::vec3>&)> callback) {
+  subscribe_sphere_frames(name, [&](int64_t, const auto& markers) { callback(markers); });
+}
+
+void remote_sensor_stream::subscribe_sphere_frames(
+    const std::string& name, std::function<void(int64_t, std::vector<glm::vec3>)> callback) {
   grpc::ClientContext context;
   register_context(&context);
   stargazer::SubscribeRequest request;
@@ -90,7 +95,7 @@ void remote_sensor_stream::subscribe_sphere(
                                   static_cast<float>(sphere.point().y()),
                                   static_cast<float>(sphere.point().z())));
     }
-    callback(markers);
+    callback(response.timestamp(), std::move(markers));
   }
   const grpc::Status status = reader->Finish();
   unregister_context(&context);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <glm/glm.hpp>
 #include <glm/gtx/quaternion.hpp>
@@ -31,6 +32,9 @@ class remote_sensor_stream {
 
   void subscribe_sphere(const std::string& name,
                         std::function<void(const std::vector<glm::vec3>&)> callback);
+  // Capture timestamp in milliseconds and the reconstructed marker positions in metres.
+  void subscribe_sphere_frames(const std::string& name,
+                               std::function<void(int64_t, std::vector<glm::vec3>)> callback);
   void subscribe_quat(const std::string& name,
                       std::function<void(const std::vector<glm::quat>&)> callback);
   void subscribe_calibration(const std::string& name,

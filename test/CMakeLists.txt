@@ -45,6 +45,7 @@ target_link_libraries(test_pose_pipeline
     PRIVATE
     GTest::gtest_main
     marionette
+    opencv_core
 )
 
 add_test(NAME test_pose_pipeline COMMAND test_pose_pipeline)

@@ -734,9 +734,13 @@ float icp_3d_3d_minimizer::update(std::size_t iter, const model_data& model,
 
 #if USE_CERES_SOLVER
     if (use_quaternion) {
-      ceres::Manifold* rotation_manifold = new ceres::QuaternionManifold{};
+      ceres::Manifold* rotation_manifold = nullptr;
       for (std::size_t i = 0; i < num_clusters; i++) {
         const auto rotate_param = &rotation_params[i * rotation_param_size];
+        // Ceres only registers parameters used by a residual. A cluster without
+        // either marker matches or a joint constraint keeps its identity delta.
+        if (!problem.HasParameterBlock(rotate_param)) continue;
+        if (!rotation_manifold) rotation_manifold = new ceres::QuaternionManifold{};
         problem.SetManifold(rotate_param, rotation_manifold);
       }
     }

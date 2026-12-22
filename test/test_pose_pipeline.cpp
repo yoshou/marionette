@@ -1,3 +1,4 @@
+#include <grpcpp/server_builder.h>
 #include <gtest/gtest.h>
 
 #include <Eigen/Dense>
@@ -8,10 +9,14 @@
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <random>
+#include <set>
 #include <vector>
 
+#include "../app/ir_marker_stream.hpp"
 #include "banded_pose_ba.hpp"
 #include "humanoid_retargeter.hpp"
+#include "motion_tracker.hpp"
+#include "pose_computation.hpp"
 #include "pose_primitive.hpp"
 #include "pose_primitive_tracker.hpp"
 #include "vrm_rig.hpp"
@@ -480,4 +485,73 @@ TEST(PosePipelineTest, PrimitiveMotionSolverSyntheticSequence) {
   const auto fresh = solver.step(returned);
   EXPECT_FALSE(fresh.heading.isApprox(before.heading));
   EXPECT_LT(std::hypot(fresh.root_pos.x(), fresh.root_pos.z()), 0.06);
+}
+
+TEST(IrPlaybackTest, TracksOneChestWhenUpperBodyMarkersDisappear) {
+  model_data model;
+  model.load(
+      (std::filesystem::path(__FILE__).parent_path().parent_path() / "data/TrackingModel.json")
+          .string());
+  frame_data_t complete{};
+  for (const auto& point : model.objects) complete.markers.push_back(point.position);
+  const auto instance = detect_model(model, complete);
+  ASSERT_EQ(instance.clusters.size(), 15u);
+  std::set<std::string> names;
+  for (const auto& cluster : instance.clusters) names.insert(cluster.cluster.name);
+  EXPECT_EQ(names.size(), 15u);
+  EXPECT_EQ(names.count("Chest"), 1u);
+
+  frame_data_t partial{};
+  for (const auto& p : complete.markers) {
+    if (p.y < 0.85f) partial.markers.push_back(p);
+  }
+  ASSERT_GE(partial.markers.size(), 10u);
+  motion_tracker tracker;
+  tracker.track_frame(model, complete, instance);
+  tracker.track_frame(model, partial, instance);
+  tracker.track_frame(model, complete, instance);
+  const auto poses = compute_pose(tracker.keyframe_clusters, tracker.params);
+  ASSERT_EQ(poses.size(), 15u);
+  for (const auto& pose : poses) {
+    for (int c = 0; c < 4; ++c) {
+      for (int r = 0; r < 4; ++r) EXPECT_TRUE(std::isfinite(pose[c][r]));
+    }
+  }
+}
+
+TEST(IrPlaybackTest, ReceivesCaptureTimesAndEmptyMarkerFrames) {
+  class service final : public stargazer::Sensor::Service {
+   public:
+    grpc::Status SubscribeSphere(grpc::ServerContext*, const stargazer::SubscribeRequest* request,
+                                 grpc::ServerWriter<stargazer::SphereMessage>* writer) override {
+      EXPECT_EQ(request->name(), "sphere");
+      stargazer::SphereMessage frame;
+      frame.set_timestamp(1664832131105LL);
+      frame.add_values()->mutable_point()->set_x(0.25);
+      writer->Write(frame);
+      frame.clear_values();
+      frame.set_timestamp(1664832131149LL);
+      writer->Write(frame);
+      return grpc::Status::OK;
+    }
+  } sensor;
+  int port = 0;
+  grpc::ServerBuilder builder;
+  builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+  builder.RegisterService(&sensor);
+  auto server = builder.BuildAndStart();
+  ASSERT_TRUE(server);
+  marionette::app::ir_marker_stream stream("127.0.0.1:" + std::to_string(port));
+  marionette::app::marker_frame_t frame;
+  const volatile std::sig_atomic_t stop = 0;
+  ASSERT_TRUE(stream.next(frame, false, stop));
+  EXPECT_EQ(frame.frame_number, 0u);
+  EXPECT_EQ(frame.timestamp_ms, 1664832131105.0);
+  ASSERT_EQ(frame.markers.size(), 1u);
+  EXPECT_FLOAT_EQ(frame.markers[0].x, 0.25f);
+  ASSERT_TRUE(stream.next(frame, false, stop));
+  EXPECT_EQ(frame.frame_number, 1u);
+  EXPECT_EQ(frame.timestamp_ms, 1664832131149.0);
+  EXPECT_TRUE(frame.markers.empty());
+  EXPECT_FALSE(stream.next(frame, false, stop));
 }

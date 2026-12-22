@@ -57,6 +57,7 @@ static bool solve_articulation(const model_data &model,
     add_result("lower_leg.L", best_indices);
     add_result("foot.L", best_indices);
   }
+  std::size_t chest_index;
   {
     std::vector<articulation_results> articulations;
     add_articulation(articulations, "Chest", "upper_arm.R");
@@ -73,6 +74,7 @@ static bool solve_articulation(const model_data &model,
       return false;
     }
 
+    chest_index = best_indices.at("Chest");
     add_result("Chest", best_indices);
     add_result("upper_arm.R", best_indices);
     add_result("lower_arm.R", best_indices);
@@ -83,7 +85,11 @@ static bool solve_articulation(const model_data &model,
   }
   {
     std::vector<articulation_results> articulations;
-    add_articulation(articulations, "Chest", "Neck");
+    // The arms and neck share a single chest transform. Fit the neck to the
+    // already selected chest instead of introducing a second, unconnected body.
+    articulations.emplace_back(model.clusters.at("Chest"), model.clusters.at("Neck"),
+                               std::vector<find_fit_result>{results.at("Chest").at(chest_index)},
+                               results.at("Neck"));
 
     const auto [best_indices, error, max_error] =
         solve_articulation_chain_constraint(model, articulations, "Neck", "Chest");
@@ -93,7 +99,6 @@ static bool solve_articulation(const model_data &model,
     }
 
     add_result("Neck", best_indices);
-    add_result("Chest", best_indices);
   }
 
   return true;
@@ -120,7 +125,7 @@ float compute_articulation_distance(const model_instance_data &clusters) {
       continue;
     }
     const auto child_cluster = get_cluster_by_name(articulation_pair.second, clusters);
-    if (!parent_cluster) {
+    if (!child_cluster) {
       continue;
     }
     const auto [pos1, rot1, pos2, rot2] =
