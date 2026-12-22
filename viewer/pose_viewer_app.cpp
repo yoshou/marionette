@@ -293,7 +293,9 @@ int main(int argc, char** argv) {
         const auto obs = tracker.update(frame);
         if (!obs.has_value()) return;
 
-        const auto solved = solver.step(*obs);
+        const auto result = solver.try_step(*obs);
+        if (!result) return;
+        const auto& solved = *result;
         auto node_mats = rig.to_viewer_node_transforms(solved.local_rot, solved.root_pos);
 
         std::vector<glm::vec3> joint_pts;

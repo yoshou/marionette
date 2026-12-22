@@ -48,9 +48,9 @@ stance_solver::stance_solver(const vrm_rig& rig, bool smoothing)
   neutral_ = 0.0016 - mean_min_y;
 }
 
-void stance_solver::reset() {
+void stance_solver::reset(bool keep_origin) {
   if (filter_) filter_->reset();
-  has_origin_ = false;
+  if (!keep_origin) has_origin_ = false;
   has_anchor_ = false;
   flat_ = {false, false};
   flat_heading_.setZero();

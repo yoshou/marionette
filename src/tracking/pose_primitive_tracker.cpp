@@ -171,39 +171,49 @@ void pose_primitive_tracker::reset() {
   next_id_ = 0;
   primary_track_id_ = -1;
   frame_idx_ = 0;
+  primary_height_mm_ = 0.0;
   tracks_.clear();
 }
 
+namespace {
+
+constexpr int k_acquisition_frames = 3;
+
+// Shoulder-to-ankle segment lengths are less sensitive to crouching than standing height.
+double body_height_mm(const person_primitive3d_t& person) {
+  const auto& p = person.body_3d_mm;
+  double total = 0.0;
+  for (int i : {0, 6}) {
+    total += (p[i] - p[i + 3]).norm() + (p[i + 3] - p[i + 4]).norm() + (p[i + 4] - p[i + 5]).norm();
+  }
+  return total * 0.5;
+}
+
+bool ready_to_track(const person_primitive3d_t& person, size_t camera_count) {
+  // Only acquisition requires full 3D support. Allow normal partial observations once locked.
+  const size_t views =
+      std::count_if(person.sources.begin(), person.sources.end(),
+                    [camera_count](const auto& src) { return src.first < camera_count; });
+  if (views < std::min<size_t>(3, camera_count)) return false;
+  const auto& p = person.body_3d_mm;
+  return std::all_of(p.begin(), p.end(), is_finite_vec3) && (p[0] - p[6]).norm() > 1.0 &&
+         (p[3] - p[9]).norm() > 1.0 && (p[3] - p[4]).norm() > 1.0 && (p[4] - p[5]).norm() > 1.0 &&
+         (p[9] - p[10]).norm() > 1.0 && (p[10] - p[11]).norm() > 1.0;
+}
+
+}  // namespace
+
 int pose_primitive_tracker::select_primary_candidate(
-    const std::vector<person_primitive3d_t>& persons) const {
-  if (persons.empty()) {
-    return -1;
-  }
-
+    const std::vector<const person_primitive3d_t*>& persons,
+    const std::vector<size_t>& track_indices) const {
   const size_t n = persons.size();
-  std::vector<int> valid_counts(n, 0);
-  bool any_complete = false;
-  for (size_t i = 0; i < n; ++i) {
-    int vc = 0;
-    for (int j = 0; j < k_num_body_joints; ++j) {
-      if (is_finite_vec3(persons[i].body_3d_mm[j])) ++vc;
-    }
-    valid_counts[i] = vc;
-    if (vc >= 9) any_complete = true;
-  }
-
-  if (!any_complete) {
-    return static_cast<int>(std::distance(
-        valid_counts.begin(), std::max_element(valid_counts.begin(), valid_counts.end())));
-  }
-
   std::vector<int> hidden(n, 0);
   if (n > 1 && !cameras_.empty()) {
     std::vector<std::array<Eigen::Vector3d, k_num_body_joints>> filled(n);
     for (size_t i = 0; i < n; ++i) {
       for (int j = 0; j < k_num_body_joints; ++j) {
-        filled[i][j] = is_finite_vec3(persons[i].body_3d_mm[j]) ? persons[i].body_3d_mm[j]
-                                                                : persons[i].pelvis_center_mm;
+        const auto& joint = persons[i]->body_3d_mm[j];
+        filled[i][j] = is_finite_vec3(joint) ? joint : persons[i]->pelvis_center_mm;
       }
     }
     hidden = compute_actor_overlap_counts(cameras_[primary_cam_idx_], filled);
@@ -212,9 +222,9 @@ int pose_primitive_tracker::select_primary_candidate(
   int best_idx = -1;
   double best_cost = std::numeric_limits<double>::infinity();
   for (size_t i = 0; i < n; ++i) {
-    if (valid_counts[i] < 9) continue;
+    if (tracks_[track_indices[i]].ready_frames < k_acquisition_frames) continue;
     const double horiz =
-        std::hypot(persons[i].pelvis_center_mm.x(), persons[i].pelvis_center_mm.z());
+        std::hypot(persons[i]->pelvis_center_mm.x(), persons[i]->pelvis_center_mm.z());
     const double cost = horiz - 3000.0 * static_cast<double>(hidden[i]);
     if (cost < best_cost) {
       best_cost = cost;
@@ -326,122 +336,90 @@ tracked_observation_t pose_primitive_tracker::pack_observation(
 std::optional<tracked_observation_t> pose_primitive_tracker::update(
     const pose_primitive_frame_t& frame) {
   const int t = frame_idx_++;
-  const auto& persons = frame.persons;
-
-  std::vector<size_t> active_indices;
-  for (size_t i = 0; i < tracks_.size(); ++i) {
-    if ((t - tracks_[i].last_frame_idx) <= max_gap_) {
-      active_indices.push_back(i);
+  // A pelvis estimate without any reconstructed joint must not keep a lost track alive.
+  std::vector<const person_primitive3d_t*> persons;
+  for (const auto& p : frame.persons) {
+    if (p.pelvis_center_mm.allFinite() &&
+        std::any_of(p.body_3d_mm.begin(), p.body_3d_mm.end(), is_finite_vec3)) {
+      persons.push_back(&p);
     }
   }
 
-  std::map<int, const person_primitive3d_t*> matched_person_for_track;
-  std::set<size_t> unmatched_persons;
-  for (size_t i = 0; i < persons.size(); ++i) {
-    unmatched_persons.insert(i);
-  }
+  // Keep the lost primary as a reference, but never assign an expired track as active.
+  const int active_gap = std::max(1, max_gap_);
+  tracks_.erase(std::remove_if(tracks_.begin(), tracks_.end(),
+                               [&](const auto& tr) {
+                                 return tr.track_id != primary_track_id_ &&
+                                        t - tr.last_frame_idx > active_gap;
+                               }),
+                tracks_.end());
 
-  if (!active_indices.empty() && !persons.empty()) {
-    const int n_act = static_cast<int>(active_indices.size());
-    const int n_per = static_cast<int>(persons.size());
-    Eigen::MatrixXd dist(n_act, n_per);
-    Eigen::MatrixXd cost(n_act, n_per);
-    std::vector<double> gate(static_cast<size_t>(n_act));
-
-    for (int r = 0; r < n_act; ++r) {
-      const auto& tr = tracks_[active_indices[r]];
-      gate[r] = 220.0 + 25.0 * static_cast<double>(t - tr.last_frame_idx);
-      for (int c = 0; c < n_per; ++c) {
-        const double d = (tr.pelvis_mm - persons[c].pelvis_center_mm).norm();
-        dist(r, c) = d;
-        cost(r, c) = (d < gate[r]) ? d : 1e6;
+  const size_t unassigned = tracks_.size();
+  std::vector<size_t> track_indices(persons.size(), unassigned);
+  if (!tracks_.empty() && !persons.empty()) {
+    constexpr double rejected = 1e6;
+    Eigen::MatrixXd cost = Eigen::MatrixXd::Constant(tracks_.size(), persons.size(), rejected);
+    for (size_t i = 0; i < tracks_.size(); ++i) {
+      const auto& tr = tracks_[i];
+      const int gap = t - tr.last_frame_idx;
+      if (gap > active_gap) continue;
+      for (size_t j = 0; j < persons.size(); ++j) {
+        const double distance = (tr.pelvis_mm - persons[j]->pelvis_center_mm).norm();
+        if (distance < 220.0 + 25.0 * gap) cost(i, j) = distance;
       }
     }
-
-    for (const auto& [r, c] : hungarian_assign(cost)) {
-      if (dist(r, c) < gate[r]) {
-        auto& tr = tracks_[active_indices[r]];
-        const auto& p = persons[c];
-        tr.last_frame_idx = t;
-        tr.pelvis_mm = p.pelvis_center_mm;
-        for (int j = 0; j < k_num_body_joints; ++j) {
-          if (is_finite_vec3(p.body_3d_mm[j])) {
-            tr.last_body_mm[j] = p.body_3d_mm[j];
-          }
-        }
-        tr.hits += 1;
-        matched_person_for_track[tr.track_id] = &p;
-        unmatched_persons.erase(static_cast<size_t>(c));
-      }
+    for (const auto& [i, j] : hungarian_assign(cost)) {
+      if (cost(i, j) < rejected) track_indices[j] = i;
     }
   }
 
-  std::map<size_t, int> spawned_track_id;
-  for (size_t idx : unmatched_persons) {
-    person_track_state_t tr;
-    tr.track_id = next_id_++;
+  int selected = -1;
+  for (size_t j = 0; j < persons.size(); ++j) {
+    const auto& p = *persons[j];
+    if (track_indices[j] == unassigned) {
+      track_indices[j] = tracks_.size();
+      tracks_.emplace_back();
+      tracks_.back().track_id = next_id_++;
+    }
+    auto& tr = tracks_[track_indices[j]];
+    if (tr.last_frame_idx != t - 1) tr.ready_frames = 0;
+    tr.ready_frames = ready_to_track(p, cameras_.size()) ? tr.ready_frames + 1 : 0;
     tr.last_frame_idx = t;
-    tr.pelvis_mm = persons[idx].pelvis_center_mm;
-    tr.last_body_mm = persons[idx].body_3d_mm;
-    tr.hits = 1;
-    tracks_.push_back(tr);
-    matched_person_for_track[tr.track_id] = &persons[idx];
-    spawned_track_id[idx] = tr.track_id;
+    tr.pelvis_mm = p.pelvis_center_mm;
+    if (tr.track_id == primary_track_id_) selected = static_cast<int>(j);
   }
 
-  if (primary_track_id_ < 0) {
-    const int chosen = select_primary_candidate(persons);
-    if (chosen < 0) {
-      return std::nullopt;
+  auto primary = std::find_if(tracks_.begin(), tracks_.end(),
+                              [&](const auto& tr) { return tr.track_id == primary_track_id_; });
+  if (primary == tracks_.end()) {
+    selected = select_primary_candidate(persons, track_indices);
+    if (selected < 0) return std::nullopt;
+    primary_height_mm_ = body_height_mm(*persons[selected]);
+  } else if (selected < 0) {
+    const int gap = t - primary->last_frame_idx;
+    if (gap <= max_gap_) return pack_observation(frame, *primary, nullptr);
+
+    // After a long absence, require one unambiguous, stable match. Exclude people seen
+    // alongside the performer. Allow up to 1.5 m/s of travel beyond the short-gap gate.
+    const double reach_mm = 500.0 + 50.0 * (gap - max_gap_);
+    for (size_t j = 0; j < persons.size(); ++j) {
+      const auto& tr = tracks_[track_indices[j]];
+      if (tr.seen_with_primary || tr.ready_frames < k_acquisition_frames ||
+          (tr.pelvis_mm - primary->pelvis_mm).norm() > reach_mm ||
+          std::abs(body_height_mm(*persons[j]) - primary_height_mm_) > 0.25 * primary_height_mm_)
+        continue;
+      if (selected >= 0) return std::nullopt;
+      selected = static_cast<int>(j);
     }
-    auto sit = spawned_track_id.find(static_cast<size_t>(chosen));
-    if (sit != spawned_track_id.end()) {
-      primary_track_id_ = sit->second;
-    } else {
-      for (const auto& [tid, ptr] : matched_person_for_track) {
-        if (ptr == &persons[static_cast<size_t>(chosen)]) {
-          primary_track_id_ = tid;
-          break;
-        }
-      }
-    }
+    if (selected < 0) return std::nullopt;
   }
 
-  person_track_state_t* primary = nullptr;
-  for (auto& tr : tracks_) {
-    if (tr.track_id == primary_track_id_) {
-      primary = &tr;
-      break;
-    }
+  auto& chosen = tracks_[track_indices[selected]];
+  primary_track_id_ = chosen.track_id;
+  for (size_t i : track_indices) {
+    if (tracks_[i].track_id != primary_track_id_) tracks_[i].seen_with_primary = true;
   }
-  if (primary == nullptr) {
-    return std::nullopt;
-  }
-
-  const person_primitive3d_t* matched = nullptr;
-  auto mit = matched_person_for_track.find(primary->track_id);
-  if (mit != matched_person_for_track.end()) {
-    matched = mit->second;
-  }
-
-  if (matched == nullptr && (t - primary->last_frame_idx) > max_gap_ && !persons.empty()) {
-    double best_d = 500.0;
-    const person_primitive3d_t* best_p = nullptr;
-    for (const auto& p : persons) {
-      const double d = (p.pelvis_center_mm - primary->pelvis_mm).norm();
-      if (d < best_d) {
-        best_d = d;
-        best_p = &p;
-      }
-    }
-    if (best_p != nullptr) {
-      matched = best_p;
-      primary->last_frame_idx = t;
-      primary->pelvis_mm = best_p->pelvis_center_mm;
-    }
-  }
-
-  return pack_observation(frame, *primary, matched);
+  return pack_observation(frame, chosen, persons[selected]);
 }
 
 }  // namespace marionette::tracking

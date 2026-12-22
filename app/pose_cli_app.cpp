@@ -344,7 +344,9 @@ int main(int argc, char** argv) {
     if (!obs.has_value()) {
       return;
     }
-    auto solved = solver.step(*obs);
+    auto result = solver.try_step(*obs);
+    if (!result) return;
+    auto& solved = *result;
     const auto t1 = std::chrono::steady_clock::now();
     const double dt_ms =
         std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count() * 1e-3;

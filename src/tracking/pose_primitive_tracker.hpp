@@ -14,12 +14,8 @@ struct person_track_state_t {
   int track_id = -1;
   int last_frame_idx = 0;
   Eigen::Vector3d pelvis_mm = Eigen::Vector3d::Zero();
-  std::array<Eigen::Vector3d, core::k_num_body_joints> last_body_mm;
-  int hits = 1;
-
-  person_track_state_t() {
-    for (auto& p : last_body_mm) p = core::nan_vec3();
-  }
+  int ready_frames = 0;
+  bool seen_with_primary = false;
 };
 
 // Solve rectangular minimum-cost linear sum assignment matching
@@ -43,7 +39,8 @@ class pose_primitive_tracker {
   const std::vector<core::calibrated_camera_t>& cameras() const { return cameras_; }
 
  private:
-  int select_primary_candidate(const std::vector<core::person_primitive3d_t>& persons) const;
+  int select_primary_candidate(const std::vector<const core::person_primitive3d_t*>& persons,
+                               const std::vector<size_t>& track_indices) const;
   core::tracked_observation_t pack_observation(const core::pose_primitive_frame_t& frame,
                                                const person_track_state_t& track,
                                                const core::person_primitive3d_t* person) const;
@@ -54,6 +51,7 @@ class pose_primitive_tracker {
   int next_id_ = 0;
   int primary_track_id_ = -1;
   int frame_idx_ = 0;
+  double primary_height_mm_ = 0.0;
   std::vector<person_track_state_t> tracks_;
 };
 

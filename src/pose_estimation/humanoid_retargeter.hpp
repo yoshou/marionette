@@ -5,6 +5,7 @@
 #include <deque>
 #include <map>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "banded_pose_ba.hpp"
@@ -33,7 +34,8 @@ struct solved_pose_t {
   Eigen::Matrix3d heading = Eigen::Matrix3d::Identity();
   double scale = 1.0;
 
-  vrm_pose_frame_t to_vrm_frame() const { return {local_rot, root_pos, blink}; }
+  bool is_finite() const;
+  vrm_pose_frame_t to_vrm_frame() const { return {local_rot, root_pos, blink, timestamp_us}; }
 };
 
 // Persistent cross-window state matching mocap/stream.py:Continuity.
@@ -92,11 +94,23 @@ class primitive_motion_solver {
                           bool refined = true, bool smoothing = true);
 
   void reset();
-  solved_pose_t step(const core::tracked_observation_t& obs);
+  // Streaming callers can skip a frame while the solver waits for a valid reference.
+  std::optional<solved_pose_t> try_step(const core::tracked_observation_t& obs);
+  solved_pose_t step(const core::tracked_observation_t& obs) { return try_step(obs).value(); }
 
   size_t frames_received() const { return received_; }
 
  private:
+  struct reference_t {
+    Eigen::Matrix3d heading;
+    Eigen::Vector3d origin;
+    double scale;
+  };
+  std::optional<reference_t> reference_;
+  std::optional<int> track_id_;
+  void clear_history();
+  solved_pose_t solve_frame(const core::tracked_observation_t& obs);
+
   std::vector<core::calibrated_camera_t> cameras_;
   const vrm_rig& rig_;
   bool refined_ = true;

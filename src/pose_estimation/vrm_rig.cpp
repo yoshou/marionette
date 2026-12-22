@@ -496,7 +496,7 @@ std::vector<glm::mat4> vrm_rig::to_viewer_node_transforms(
 bool vrm_rig::save_glb(const std::string& output_path, const std::string& clip_name,
                        const std::vector<vrm_pose_frame_t>& frames, double fps,
                        const std::string& recording, const std::string& dataset) const {
-  if (!is_loaded() || frames.empty()) {
+  if (!is_loaded() || frames.empty() || !std::isfinite(fps) || fps <= 0.0) {
     return false;
   }
 
@@ -540,9 +540,18 @@ bool vrm_rig::save_glb(const std::string& output_path, const std::string& clip_n
   };
 
   const size_t T = frames.size();
-  std::vector<float> times(T);
-  for (size_t t = 0; t < T; ++t) {
-    times[t] = static_cast<float>(static_cast<double>(t) / fps);
+  // Accumulate differences in double precision before converting to glTF seconds.
+  // A missing pose must not shorten the clip. Untimed and repeated stamps use the nominal rate.
+  std::vector<float> times(T, 0.0f);
+  double elapsed = 0.0;
+  for (size_t t = 1; t < T; ++t) {
+    const auto& prev = frames[t - 1].timestamp_us;
+    const auto& curr = frames[t].timestamp_us;
+    elapsed += (prev && curr && *curr > *prev)
+                   ? (static_cast<double>(*curr) - static_cast<double>(*prev)) * 1e-6
+                   : 1.0 / fps;
+    times[t] = static_cast<float>(elapsed);
+    if (times[t] <= times[t - 1]) times[t] = std::nextafter(times[t - 1], INFINITY);
   }
   const int time_acc = add_accessor(times, 1, "SCALAR");
 

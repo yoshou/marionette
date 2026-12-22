@@ -17,7 +17,7 @@ class stance_solver {
  public:
   explicit stance_solver(const vrm_rig& rig, bool smoothing = true);
 
-  void reset();
+  void reset(bool keep_origin = false);
 
   void update(std::vector<Eigen::Matrix3d>& local, Eigen::Vector3d& root,
               const std::array<Eigen::Vector3d, core::k_num_body_joints>& body_canon_m,

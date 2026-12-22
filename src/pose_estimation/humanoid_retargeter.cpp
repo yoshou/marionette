@@ -1589,10 +1589,24 @@ primitive_motion_solver::primitive_motion_solver(std::vector<calibrated_camera_t
       smoothing_(smoothing),
       stance_(rig, smoothing) {}
 
+bool solved_pose_t::is_finite() const {
+  const auto finite = [](const auto& value) { return value.allFinite(); };
+  return root_pos.allFinite() && heading.allFinite() && std::isfinite(blink) &&
+         std::isfinite(scale) && scale > 0.0 && std::all_of(xyz_mm.begin(), xyz_mm.end(), finite) &&
+         std::all_of(body_canon_m.begin(), body_canon_m.end(), finite) &&
+         std::all_of(local_rot.begin(), local_rot.end(), finite);
+}
+
 void primitive_motion_solver::reset() {
+  reference_.reset();
+  clear_history();
+}
+
+void primitive_motion_solver::clear_history() {
+  track_id_.reset();
   received_ = 0;
   ground_.reset();
-  stance_.reset();
+  stance_.reset(reference_.has_value());
   stream_.reset();
   hist_original_.clear();
   hist_rough_.clear();
@@ -1605,7 +1619,27 @@ void primitive_motion_solver::reset() {
   hist_hands_.clear();
 }
 
-solved_pose_t primitive_motion_solver::step(const tracked_observation_t& obs) {
+std::optional<solved_pose_t> primitive_motion_solver::try_step(const tracked_observation_t& obs) {
+  // A newly acquired track must not interpolate against the lost track's history.
+  if (track_id_ && *track_id_ != obs.track_id) clear_history();
+  if (!track_id_) {
+    if (!std::all_of(obs.body_3d_mm.begin(), obs.body_3d_mm.end(), is_finite_vec3))
+      return std::nullopt;
+    track_id_ = obs.track_id;
+  }
+
+  auto pose = solve_frame(obs);
+  if (!pose.is_finite()) {
+    clear_history();
+    return std::nullopt;
+  }
+  if (!reference_) {
+    reference_ = reference_t{stream_->heading, stream_->origin, stream_->scale};
+  }
+  return pose;
+}
+
+solved_pose_t primitive_motion_solver::solve_frame(const tracked_observation_t& obs) {
   ++received_;
 
   // Build temporal/spatial rough fallback for BA initialization.
@@ -1687,6 +1721,12 @@ solved_pose_t primitive_motion_solver::step(const tracked_observation_t& obs) {
 
   if (!stream_) {
     stream_ = std::make_unique<continuity_state_t>(rig_, xyz, smoothing_);
+    if (reference_) {
+      stream_->heading = reference_->heading;
+      stream_->origin = reference_->origin;
+      stream_->scale = reference_->scale;
+      stream_->has_origin = true;
+    }
   }
   stream_->offset = offset;
   stream_->start = T - 1;

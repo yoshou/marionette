@@ -204,6 +204,8 @@ TEST(PosePipelineTest, PosePrimitiveTrackerMultiPersonAnd2DFallback) {
   f0.persons = {p_near, p_far};
   fill_views(f0, f0.persons);
 
+  EXPECT_FALSE(tracker.update(f0));
+  EXPECT_FALSE(tracker.update(f0));
   const auto obs0 = tracker.update(f0);
   ASSERT_TRUE(obs0.has_value());
   const int primary_id = obs0->track_id;
@@ -233,6 +235,61 @@ TEST(PosePipelineTest, PosePrimitiveTrackerMultiPersonAnd2DFallback) {
   ASSERT_TRUE(obs2.has_value());
   EXPECT_EQ(obs2->track_id, primary_id);
   EXPECT_TRUE(std::isfinite(obs2->points_133[0][k_body_rtm_indices[3]].x()));
+}
+
+TEST(PosePipelineTest, TrackerWaitsForConsistentJointsAndReacquiresAfterLoss) {
+  const auto cams = make_synthetic_ring_cameras(5);
+  pose_primitive_tracker tracker(cams, 10);
+  pose_primitive_frame_t frame;
+  auto person = [](double x) {
+    person_primitive3d_t p;
+    p.body_3d_mm = make_standing_body_mm(0.0, x);
+    p.pelvis_center_mm = 0.5 * (p.body_3d_mm[3] + p.body_3d_mm[9]);
+    for (int i = 0; i < 3; ++i) p.sources[i].camera_index = i;
+    return p;
+  };
+  auto update = [&](std::vector<person_primitive3d_t> people) {
+    ++frame.frame_number;
+    frame.persons = std::move(people);
+    return tracker.update(frame);
+  };
+
+  const auto actor = person(0.0);
+  auto partial = actor;
+  partial.body_3d_mm[0] = partial.body_3d_mm[6] = nan_vec3();
+  for (int i = 0; i < 5; ++i) EXPECT_FALSE(update({partial}));
+  auto weak = actor;
+  weak.sources.erase(2);
+  for (int i = 0; i < 5; ++i) EXPECT_FALSE(update({weak}));
+  EXPECT_FALSE(update({actor}));
+  EXPECT_FALSE(update({actor}));
+  EXPECT_FALSE(update({}));
+  EXPECT_FALSE(update({actor}));
+  EXPECT_FALSE(update({actor}));
+  const auto first = update({actor});
+  ASSERT_TRUE(first);
+
+  // The other person was present while tracking the performer. Never adopt that track.
+  const auto other = person(750.0);
+  ASSERT_TRUE(update({actor, other}));
+  auto empty = actor;
+  empty.body_3d_mm.fill(nan_vec3());
+  for (int i = 0; i < 10; ++i) {
+    auto held = update({empty, other});
+    ASSERT_TRUE(held);
+    EXPECT_EQ(held->track_id, first->track_id);
+    EXPECT_FALSE(held->body_3d_mm[0].allFinite());
+  }
+  for (int i = 0; i < 12; ++i) EXPECT_FALSE(update({empty, other}));
+
+  // Two equally plausible new tracks, then one unambiguous return beyond the old 500 mm gate.
+  const auto returning = person(-650.0);
+  for (int i = 0; i < 4; ++i) EXPECT_FALSE(update({other, returning, actor}));
+  const auto recovered = update({other, returning});
+  ASSERT_TRUE(recovered);
+  EXPECT_NE(recovered->track_id, first->track_id);
+  EXPECT_TRUE(recovered->body_3d_mm[3].isApprox(returning.body_3d_mm[3]));
+  EXPECT_EQ(tracker.primary_track_id(), recovered->track_id);
 }
 
 TEST(PosePipelineTest, GroundProtectorAnchorsAndClampsFloorDip) {
@@ -291,23 +348,33 @@ TEST(PosePipelineTest, VrmRigLoadFkAndGlbRoundtrip) {
   ASSERT_TRUE(std::filesystem::exists(tmp_glb));
   EXPECT_GT(std::filesystem::file_size(tmp_glb), 1024u);
 
-  // Verify GLB header magic and JSON animation structure.
-  std::ifstream ifs(tmp_glb, std::ios::binary);
-  char hdr[12];
-  ifs.read(hdr, 12);
-  EXPECT_EQ(std::string(hdr, 4), "glTF");
-  uint32_t json_len = 0;
-  char chunk_type[4];
-  ifs.read(reinterpret_cast<char*>(&json_len), 4);
-  ifs.read(chunk_type, 4);
-  EXPECT_EQ(std::string(chunk_type, 4), "JSON");
-  std::string json_str(json_len, '\0');
-  ifs.read(json_str.data(), json_len);
-  const auto doc = nlohmann::json::parse(json_str);
-  ASSERT_TRUE(doc.contains("animations"));
-  EXPECT_EQ(doc["animations"].size(), 1u);
-  EXPECT_EQ(doc["animations"][0]["name"], "UnitTestClip");
+  auto check_clip = [&](const char* name, double duration) {
+    std::ifstream ifs(tmp_glb, std::ios::binary);
+    char hdr[12];
+    ASSERT_TRUE(ifs.read(hdr, 12));
+    EXPECT_EQ(std::string(hdr, 4), "glTF");
+    uint32_t json_len = 0;
+    char chunk_type[4];
+    ASSERT_TRUE(ifs.read(reinterpret_cast<char*>(&json_len), 4));
+    ASSERT_TRUE(ifs.read(chunk_type, 4));
+    EXPECT_EQ(std::string(chunk_type, 4), "JSON");
+    std::string json_str(json_len, '\0');
+    ASSERT_TRUE(ifs.read(json_str.data(), json_len));
+    const auto doc = nlohmann::json::parse(json_str);
+    ASSERT_TRUE(doc.contains("animations"));
+    ASSERT_EQ(doc["animations"].size(), 1u);
+    EXPECT_EQ(doc["animations"][0]["name"], name);
+    const auto input = doc["animations"][0]["samplers"][0]["input"].get<int>();
+    EXPECT_NEAR(doc["accessors"][input]["max"][0].get<double>(), duration, 1e-6);
+  };
+  check_clip("UnitTestClip", 2.0 / k_fps);
 
+  // Epoch timestamps must be converted to elapsed seconds before narrowing to float.
+  frames[0].timestamp_us = 1752416840082000LL;
+  frames[1].timestamp_us = *frames[0].timestamp_us + 33000;
+  frames[2].timestamp_us = *frames[0].timestamp_us + 1033000;
+  ASSERT_TRUE(rig.save_glb(tmp_glb.string(), "GapClip", frames, k_fps));
+  check_clip("GapClip", 1.033);
   std::filesystem::remove(tmp_glb);
 }
 
@@ -327,12 +394,18 @@ TEST(PosePipelineTest, PrimitiveMotionSolverSyntheticSequence) {
   std::vector<Eigen::Matrix3d> world_rot;
   std::vector<Eigen::Vector3d> world_pos;
 
-  for (int f = 0; f < num_frames; ++f) {
+  auto make_observation = [&](int f, int track_id = 0) {
     tracked_observation_t obs;
     obs.frame_number = static_cast<uint64_t>(f);
     obs.timestamp_us = static_cast<int64_t>(static_cast<double>(f) * 1e6 / k_fps);
-    obs.track_id = 0;
+    obs.track_id = track_id;
     obs.body_3d_mm = make_standing_body_mm(static_cast<double>(f) / k_fps);
+    if (track_id != 0) {
+      // Turn and walk half a metre during a gap in tracking.
+      for (auto& joint : obs.body_3d_mm) {
+        joint = Eigen::Vector3d(joint.z() + 500.0, joint.y(), -joint.x());
+      }
+    }
     obs.points_133.resize(cams.size());
     obs.corrected_body_uv.resize(cams.size());
     obs.corrected_body_score.resize(cams.size());
@@ -350,6 +423,16 @@ TEST(PosePipelineTest, PrimitiveMotionSolverSyntheticSequence) {
       }
     }
 
+    return obs;
+  };
+
+  auto incomplete = make_observation(0);
+  incomplete.body_3d_mm[0] = incomplete.body_3d_mm[6] = nan_vec3();
+  EXPECT_FALSE(solver.try_step(incomplete));
+  EXPECT_EQ(solver.frames_received(), 0u);
+
+  for (int f = 0; f < num_frames; ++f) {
+    const auto obs = make_observation(f);
     const auto t0 = std::chrono::steady_clock::now();
     const auto solved = solver.step(obs);
     const auto t1 = std::chrono::steady_clock::now();
@@ -382,4 +465,19 @@ TEST(PosePipelineTest, PrimitiveMotionSolverSyntheticSequence) {
   std::cout << "[test_pose_pipeline] 30-frame synthetic mean solve time: " << mean_ms
             << " ms/frame\n";
   EXPECT_LT(mean_ms, 15.0);
+
+  const auto before = solver.step(make_observation(num_frames));
+  const auto returned = make_observation(2 * num_frames, 1);
+  const auto after = solver.step(returned);
+  EXPECT_EQ(solver.frames_received(), 1u);
+  EXPECT_TRUE(after.heading.isApprox(before.heading));
+  EXPECT_DOUBLE_EQ(after.scale, before.scale);
+  const Eigen::Vector3d delta = after.root_pos - before.root_pos;
+  EXPECT_NEAR(std::hypot(delta.x(), delta.z()), 0.5 * before.scale, 0.06);
+
+  // Only an explicit reset should establish a new coordinate system.
+  solver.reset();
+  const auto fresh = solver.step(returned);
+  EXPECT_FALSE(fresh.heading.isApprox(before.heading));
+  EXPECT_LT(std::hypot(fresh.root_pos.x(), fresh.root_pos.z()), 0.06);
 }

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <glm/glm.hpp>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -60,6 +61,7 @@ struct vrm_pose_frame_t {
   std::vector<Eigen::Matrix3d> local_rot;  // [num_nodes] local 3x3 rotation
   Eigen::Vector3d root_pos = Eigen::Vector3d::Zero();
   double blink = 0.0;
+  std::optional<int64_t> timestamp_us = std::nullopt;  // Untimed clips use fixed fps.
 };
 
 class vrm_rig {
